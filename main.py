@@ -20,6 +20,13 @@ Strategy: slow multi-hour trend regime + $100 ladder + pace rotation.
 Deterministic: all decisions are pure functions of the bars and fills the
 harness sent; integer basis-point arithmetic only, no floats in decisions,
 no clock, no randomness, no files, no environment reads.
+
+A flat-market guard sits on top of the pace rotation: when the last ten
+closes span less than five basis points the tape is effectively frozen, so
+a rotation sell then would only pay spread and slippage for a trade the
+window does not need yet. The guard never touches the ladder or the rebuy
+leg, so the position target is untouched — it only postpones a rotation by
+a bar until the tape moves again.
 """
 
 import os
@@ -53,6 +60,10 @@ DEEP_SLOW = -30              # 480-min return <= -30 bps -> trimmed core
 PACE = 22                    # target trades per 240-bar window (2 of margin)
 ROT_MIN_GAP = 3              # bars since the last fill before rotating again
 
+# --- flat-market guard: skip a rotation sell on a frozen tape ---
+RANGE_K = 10                 # closes spanned by the range check
+RANGE_FLAT_BPS = 5           # 10-bar close range below this = frozen tape
+
 
 def ret_bps(closes, i, k):
     """Integer return in bps of closes[i] vs closes[i-k]; None if too early."""
@@ -60,6 +71,21 @@ def ret_bps(closes, i, k):
         return None
     old = closes[i - k]
     return (closes[i] - old) * 10000 // old
+
+
+def range_bps(closes, i, k):
+    """Span of the last k closes in bps (high minus low, over the low).
+
+    Returns None until k closes exist. A tiny span means the tape barely
+    moved over those bars: chopping a rotation there buys nothing but
+    spread, so the caller treats it as a frozen market and waits a bar.
+    """
+    if i < k - 1:
+        return None
+    window = closes[i - k + 1:i + 1]
+    lo = min(window)
+    hi = max(window)
+    return (hi - lo) * 10000 // lo
 
 
 class Bot:
@@ -139,14 +165,19 @@ class Bot:
         # rotate one $120 slice out and buy it back on the next bar. The
         # urgent branch fires near the window's end so a ladder move can
         # never leave a window short, even if it blocked rotations.
+        # The flat-market guard sits outside both branches: on a frozen
+        # tape a rotation is pure cost, so we hold the slice and let the
+        # next bar's movement decide instead of forcing the trade now.
         elapsed = state.seq - self.win_start
         expected = elapsed * PACE // 240
         behind = self.win_trades < expected
         remaining = 240 - elapsed
         deficit = PACE - self.win_trades
         urgent = deficit > 0 and remaining <= deficit * 12 + 6
+        span = range_bps(self.closes, i, RANGE_K)
+        frozen = span is not None and span < RANGE_FLAT_BPS
         mid_ladder = abs(cur_val - self.target) >= SLICE
-        if (behind or urgent) and state.seq - self.last_trade_bar >= ROT_MIN_GAP and held_qty:
+        if (behind or urgent) and not frozen and state.seq - self.last_trade_bar >= ROT_MIN_GAP and held_qty:
             if not mid_ladder or urgent:
                 q = min(held_qty, self.qty_for_value(state, ROT_SELL))
                 if q > 0 and (q == held_qty or state.value(SYMBOL, q) >= MIN_NOTIONAL):
